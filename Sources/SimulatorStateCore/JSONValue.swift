@@ -1,6 +1,6 @@
 import Foundation
 
-/// A lossless, Sendable representation of the JSON values used by profiles,
+/// A Sendable representation of the JSON values used by profiles,
 /// plans, and MCP structured results.
 public enum JSONValue: Codable, Equatable, Sendable {
     case null
@@ -15,18 +15,18 @@ public enum JSONValue: Codable, Equatable, Sendable {
         let container = try decoder.singleValueContainer()
         if container.decodeNil() {
             self = .null
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
         } else if let value = try? container.decode(Bool.self) {
             self = .bool(value)
         } else if let value = try? container.decode(Int.self) {
             self = .integer(value)
         } else if let value = try? container.decode(Double.self) {
             self = .number(value)
-        } else if let value = try? container.decode(String.self) {
-            self = .string(value)
-        } else if let value = try? container.decode([JSONValue].self) {
-            self = .array(value)
         } else if let value = try? container.decode([String: JSONValue].self) {
             self = .object(value)
+        } else if let value = try? container.decode([JSONValue].self) {
+            self = .array(value)
         } else {
             throw DecodingError.dataCorruptedError(
                 in: container,
@@ -91,7 +91,7 @@ extension JSONValue: CustomStringConvertible {
         case let .string(value): value
         case let .array(value): "[\(value.map(\.description).joined(separator: ", "))]"
         case let .object(value):
-            "{" + value.keys.sorted().map { "\($0): \(value[$0]!.description)" }.joined(separator: ", ") + "}"
+            "{" + value.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: ", ") + "}"
         }
     }
 }

@@ -41,7 +41,40 @@ enum SimctlOutputParser {
         )
     }
 
+    static func preferenceDomain(_ output: String) -> [String: Any]? {
+        // defaults export to stdout produces XML. The OpenStep parser can
+        // accept whitespace as an empty dictionary, hiding an unreadable key.
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        let plist = try? PropertyListSerialization.propertyList(from: Data(output.utf8), format: &format)
+        return format == .xml ? plist as? [String: Any] : nil
+    }
+
+    // A missing key is known to be absent. Other plist types (data, dates,
+    // dictionaries) cannot be represented as managed preference values.
+    static func preference(_ key: String, in values: [String: Any]) -> JSONValue? {
+        guard let raw = values[key] else { return .null }
+        if let array = raw as? [Any] {
+            let elements = array.compactMap(preferenceScalar)
+            return elements.count == array.count ? .array(elements) : nil
+        }
+        return preferenceScalar(raw)
+    }
+
+    private static func preferenceScalar(_ raw: Any) -> JSONValue? {
+        if let string = raw as? String { return .string(string) }
+        guard let number = raw as? NSNumber else { return nil }
+        // NSNumber bridges both a boolean and an integer 0/1 to Swift Bool.
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return .bool(number.boolValue) }
+        if CFNumberIsFloatType(number) {
+            return number.doubleValue.isFinite ? .number(number.doubleValue) : nil
+        }
+        return Int(exactly: number).map(JSONValue.integer)
+    }
+
     static func applications(data: Data) throws -> [InstalledApplication] {
+        guard data.contains(where: { $0 > 0x20 }) else {
+            throw SimctlDriverError.malformedOutput("listapps returned no data")
+        }
         let raw: Any
         if let json = try? JSONSerialization.jsonObject(with: data) {
             raw = json
@@ -56,10 +89,18 @@ enum SimctlOutputParser {
         guard let root = raw as? [String: Any] else {
             throw SimctlDriverError.malformedOutput("listapps root must be an object")
         }
-        let applicationsObject = (root["apps"] as? [String: Any]) ?? root
-        return applicationsObject.compactMap { key, rawValue in
-            guard let value = rawValue as? [String: Any] else { return nil }
+        guard let applicationsObject = (root["apps"] ?? root) as? [String: Any] else {
+            throw SimctlDriverError.malformedOutput("listapps apps must be an object")
+        }
+        var identifiers = Set<String>()
+        return try applicationsObject.map { key, rawValue in
+            guard let value = rawValue as? [String: Any] else {
+                throw SimctlDriverError.malformedOutput("invalid listapps entry for \(key)")
+            }
             let bundleIdentifier = value["CFBundleIdentifier"] as? String ?? key
+            guard !bundleIdentifier.isEmpty, identifiers.insert(bundleIdentifier).inserted else {
+                throw SimctlDriverError.malformedOutput("empty or duplicate listapps identifier: \(bundleIdentifier)")
+            }
             let bundlePath = value["Bundle"] as? String
                 ?? value["BundlePath"] as? String
                 ?? value["Path"] as? String

@@ -153,39 +153,45 @@ public struct SimulatorStateProfile: Codable, Equatable, Sendable {
             throw StateCoreError.invalidProfile("target values must not be empty")
         }
 
-        let appIDs = spec.applications.map(\.bundleIdentifier)
-        guard appIDs.allSatisfy({ !$0.isEmpty }) else {
-            throw StateCoreError.invalidProfile("application bundle identifiers must not be empty")
-        }
-        guard Set(appIDs).count == appIDs.count else {
-            throw StateCoreError.invalidProfile("application bundle identifiers must be unique")
-        }
-        guard spec.applications.compactMap(\.sourcePath).allSatisfy({ !$0.isEmpty }) else {
-            throw StateCoreError.invalidProfile("application source paths must not be empty")
-        }
-        guard !spec.applications.contains(where: { $0.presence == .absent && $0.sourcePath != nil }) else {
-            throw StateCoreError.invalidProfile("absent applications must not include sourcePath")
+        var appIDs = Set<String>()
+        for application in spec.applications {
+            guard !application.bundleIdentifier.isEmpty else {
+                throw StateCoreError.invalidProfile("application bundle identifiers must not be empty")
+            }
+            guard appIDs.insert(application.bundleIdentifier).inserted else {
+                throw StateCoreError.invalidProfile("application bundle identifiers must be unique")
+            }
+            if let path = application.sourcePath {
+                guard !path.isEmpty else {
+                    throw StateCoreError.invalidProfile("application source paths must not be empty")
+                }
+                guard application.presence != .absent else {
+                    throw StateCoreError.invalidProfile("absent applications must not include sourcePath")
+                }
+            }
         }
 
-        let preferenceIDs = spec.preferences.map(\.identifier)
-        guard spec.preferences.allSatisfy({ !$0.domain.isEmpty && !$0.key.isEmpty }) else {
-            throw StateCoreError.invalidProfile("preference domains and keys must not be empty")
-        }
-        guard Set(preferenceIDs).count == preferenceIDs.count else {
-            throw StateCoreError.invalidProfile("preference domain/key pairs must be unique")
-        }
-        guard spec.preferences.allSatisfy({ $0.value.isDefaultsCompatible }) else {
-            throw StateCoreError.invalidProfile(
-                "preference values must be null, a scalar, or an array of scalars"
-            )
+        var preferenceIDs = Set<PreferenceValue.Identity>()
+        for preference in spec.preferences {
+            guard !preference.domain.isEmpty, !preference.key.isEmpty else {
+                throw StateCoreError.invalidProfile("preference domains and keys must not be empty")
+            }
+            guard preferenceIDs.insert(preference.identity).inserted else {
+                throw StateCoreError.invalidProfile("preference domain/key pairs must be unique")
+            }
+            guard preference.value.isDefaultsCompatible else {
+                throw StateCoreError.invalidProfile(
+                    "preference values must be null, a scalar, or an array of scalars"
+                )
+            }
         }
 
         if let statusBar = spec.statusBar {
-            try validateStatusBar(statusBar)
+            try Self.validateStatusBar(statusBar)
         }
     }
 
-    private func validateStatusBar(_ statusBar: [String: JSONValue]) throws {
+    package static func validateStatusBar(_ statusBar: [String: JSONValue]) throws {
         guard !statusBar.isEmpty else {
             throw StateCoreError.invalidProfile("statusBar must contain at least one override")
         }
@@ -220,14 +226,14 @@ public struct SimulatorStateProfile: Codable, Equatable, Sendable {
         try requireInteger("batteryLevel", range: 0 ... 100, in: statusBar)
     }
 
-    private func requireString(_ key: String, in values: [String: JSONValue]) throws {
+    private static func requireString(_ key: String, in values: [String: JSONValue]) throws {
         guard let value = values[key] else { return }
         guard case .string = value else {
             throw StateCoreError.invalidProfile("statusBar.\(key) must be a string")
         }
     }
 
-    private func requireEnum(
+    private static func requireEnum(
         _ key: String,
         values allowed: Set<String>,
         in values: [String: JSONValue]
@@ -238,7 +244,7 @@ public struct SimulatorStateProfile: Codable, Equatable, Sendable {
         }
     }
 
-    private func requireInteger(
+    private static func requireInteger(
         _ key: String,
         range: ClosedRange<Int>,
         in values: [String: JSONValue]
@@ -255,6 +261,8 @@ public struct SimulatorStateProfile: Codable, Equatable, Sendable {
 public enum StateCoreError: Error, Equatable, LocalizedError, Sendable {
     case unsupportedAPIVersion(String)
     case invalidProfile(String)
+    case invalidSnapshot(String)
+    case invalidPlan(String)
     case targetMismatch(String)
     case unknownPreset(String)
 
@@ -262,6 +270,8 @@ public enum StateCoreError: Error, Equatable, LocalizedError, Sendable {
         switch self {
         case let .unsupportedAPIVersion(version): "Unsupported API version: \(version)"
         case let .invalidProfile(message): "Invalid profile: \(message)"
+        case let .invalidSnapshot(message): "Invalid snapshot: \(message)"
+        case let .invalidPlan(message): "Invalid plan: \(message)"
         case let .targetMismatch(message): "Target mismatch: \(message)"
         case let .unknownPreset(name):
             "Unknown preset: \(name). Available presets: \(SimulatorStatePresetCatalog.names.joined(separator: ", "))"

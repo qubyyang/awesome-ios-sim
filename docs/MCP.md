@@ -30,7 +30,7 @@ point to the intended Xcode installation.
 
 - Stateless requests with protocol version and client capabilities in request `_meta`.
 - `server/discover`.
-- `ping`.
+- `ping` as a compatibility extension.
 - `tools/list` with deterministic ordering, cache metadata, and JSON Schema 2020-12.
 - `tools/call` with text and structured content.
 - `resultType: "complete"` and server identity response metadata.
@@ -60,8 +60,10 @@ Every current-era request must contain:
 }
 ```
 
-Missing metadata returns JSON-RPC `-32602`. Unsupported versions return MCP `-32022` with the supported
-version list.
+Missing metadata returns JSON-RPC `-32602`. Optional `io.modelcontextprotocol/clientInfo` must contain
+string fields `name` and `version`. Unsupported versions return MCP `-32022` with `data.requested` and
+`data.supported`. The server also includes `data.supportedVersions` for existing clients. Error responses
+echo the request ID when a valid string or integer ID is available.
 
 ## Tools
 
@@ -79,8 +81,9 @@ Returns the managed snapshot and capability metadata. Read-only.
 
 ### `simulator_presets`
 
-No arguments. Returns the stable names and descriptions of all built-in composition presets. Read-only and
-does not access Xcode or a simulator.
+No arguments. The `2026-07-28` response returns an array of names and descriptions in `structuredContent`.
+Handshake clients receive this array in `structuredContent.result`. The `2024-11-05` response also includes
+the JSON payload as a text block. Presets work offline.
 
 ### `simulator_compose`
 
@@ -108,9 +111,12 @@ each entry must contain exactly one `preset` or `layer`. Later scalar values win
 }
 ```
 
-`overlays` and `snapshot` are optional. Composition uses the same ordered contract as `simulator_compose`.
+`overlays` and `snapshot` are optional. `snapshot` and `udid` are mutually exclusive.
+Composition uses the same ordered contract as `simulator_compose`.
 When `snapshot` is omitted, the server reads a live simulator selected by explicit `udid` or by the profile
 selector. Ambiguous selectors fail instead of choosing an arbitrary device.
+Live planning on a booted device compares the requested preference keys when their domains are readable.
+The diff can contain current values for these keys. Domains unrelated to the profile are skipped.
 
 ### `simulator_apply`
 
@@ -121,8 +127,10 @@ selector. Ambiguous selectors fail instead of choosing an arbitrary device.
 }
 ```
 
-Omitted or false `confirm` returns a dry-run report and executes nothing. Only the JSON boolean `true` enables
-mutation. Clients should show the plan and obtain human confirmation before sending it.
+Omitted or false `confirm` returns a dry-run report. Only the JSON boolean `true` enables mutation. The server
+rejects other types and unknown tool arguments. Both modes validate the entire plan before processing its
+first operation. A confirmed apply also checks that all install sources are readable before changing state.
+Clients should show the plan and obtain human confirmation before sending it.
 
 ## Recommended agent policy
 

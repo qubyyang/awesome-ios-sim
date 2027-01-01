@@ -68,7 +68,7 @@ public protocol PlanApplying: Sendable {
 
 /// Serializes operations for a plan and stops at the first failure. A caller
 /// must pass `confirmed: true`; otherwise the method returns a dry-run report.
-public final class SimulatorPlanApplier: PlanApplying, @unchecked Sendable {
+public final class SimulatorPlanApplier: PlanApplying {
     private let controller: any SimulatorControlling
     private let lock = NSLock()
 
@@ -77,12 +77,29 @@ public final class SimulatorPlanApplier: PlanApplying, @unchecked Sendable {
     }
 
     public func apply(_ plan: SimulatorStatePlan, confirmed: Bool) throws -> PlanExecutionReport {
+        try plan.validate()
+        // Check every command before a preceding operation (especially erase) can run.
+        for operation in plan.operations {
+            _ = try SimctlClient.commandArguments(for: operation)
+        }
         guard confirmed else {
             return PlanExecutionReport(plan: plan, status: .dryRun)
         }
 
         lock.lock()
         defer { lock.unlock() }
+
+        // A saved plan may outlive its build products. Check them before an erase or uninstall.
+        for operation in plan.operations where operation.action == .installApplication {
+            if let path = operation.arguments["sourcePath"]?.stringValue,
+               !FileManager.default.isReadableFile(atPath: path) {
+                return PlanExecutionReport(
+                    plan: plan,
+                    status: .failed,
+                    failure: "Cannot read install source for \(operation.id): \(path)"
+                )
+            }
+        }
 
         var receipts: [OperationReceipt] = []
         for operation in plan.operations {

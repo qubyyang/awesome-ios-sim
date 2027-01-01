@@ -19,12 +19,11 @@ class AwesomeIosSim < Formula
 
   def install
     architecture = Hardware::CPU.arm? ? "arm64" : "x86_64"
-    package = "awesome-ios-sim-#{version}-macos-#{architecture}"
-    bin.install "#{package}/bin/ios-sim-state"
-    bin.install "#{package}/bin/ios-sim-state-mcp"
-    doc.install "#{package}/README.md"
-    doc.install "#{package}/README.zh-CN.md"
-    prefix.install "#{package}/RELEASE-METADATA.json"
+    package = buildpath/"awesome-ios-sim-#{version}-macos-#{architecture}"
+    package = buildpath unless package.directory?
+    bin.install package/"bin/ios-sim-state", package/"bin/ios-sim-state-mcp"
+    doc.install package/"README.md", package/"README.zh-CN.md"
+    prefix.install package/"RELEASE-METADATA.json"
   end
 
   test do

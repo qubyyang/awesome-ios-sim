@@ -24,7 +24,7 @@
 - 实时模拟器操作需要完整 Xcode 与 iOS Simulator Runtime。
 
 插件包以源码形式分发。首次启动时会通过 `swift run -c release` 运行包内 Swift 源码；后续启动若
-检测到包内已有 release 可执行文件，会优先直接使用它。
+检测到包内已有带执行权限的 release 普通文件，会优先直接使用它。文件缺失或缺少执行权限时会调用 SwiftPM。
 
 ## 安装
 

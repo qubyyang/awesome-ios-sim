@@ -18,6 +18,21 @@ initial alpha tag.
 ### Changed
 
 - Manual release-candidate runs validate the universal packaging path without requiring or exposing signing secrets.
+- Composition builds keyed collections once, and live planning reuses inventory and skips unnecessary app reads.
+- MCP decodes tool arguments and encodes results directly, and advertises the preset result shape for each
+  protocol version. JSON decoding errors identify the field path in CLI and MCP requests.
+- Live planning on booted devices compares requested preferences once per domain when readback is available.
+
+### Fixed
+
+- Plans now restore managed state after erase and avoid temporary boots for matched or skipped changes.
+- Duplicate snapshot entries produce validation errors. Preference identity, deletion, and mixed scalar arrays
+  survive composition and execution.
+- CLI and MCP validate plan targets and command arguments before execution. Confirmed plans check that install
+  sources are readable before the first mutation. The CLI also checks the requested journal directory before
+  execution. Unknown options, ambiguous live targets, and invalid confirmation values produce errors.
+- The npm bundle includes all SwiftPM test targets. The DSH plugin falls back to SwiftPM when its cached
+  binary is missing or lacks execute permission. Homebrew formulas support both archive staging layouts.
 
 ## [0.1.0] - 2026-08-22
 

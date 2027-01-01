@@ -143,7 +143,16 @@ public struct SimulatorStateComposer: Sendable {
         overlays: [SimulatorStateOverlay]
     ) throws -> SimulatorStateProfile {
         try profile.validate()
-        var spec = profile.spec
+        guard !overlays.isEmpty else { return profile }
+
+        let base = profile.spec
+        var power = base.power
+        var eraseBeforeApply = base.eraseBeforeApply
+        var applications = Dictionary(uniqueKeysWithValues: base.applications.lazy.map {
+            ($0.bundleIdentifier, $0)
+        })
+        var preferences = Dictionary(uniqueKeysWithValues: base.preferences.lazy.map { ($0.identity, $0) })
+        var statusBar = base.statusBar ?? [:]
 
         for overlay in overlays {
             let layer: SimulatorStateLayer
@@ -152,7 +161,18 @@ public struct SimulatorStateComposer: Sendable {
             case let .preset(name): layer = try SimulatorStatePresetCatalog.layer(named: name)
             }
             try layer.validate()
-            spec = merge(spec, with: layer.spec)
+            let spec = layer.spec
+            power = spec.power ?? power
+            eraseBeforeApply = spec.eraseBeforeApply ?? eraseBeforeApply
+            for application in spec.applications ?? [] {
+                applications[application.bundleIdentifier] = application
+            }
+            for preference in spec.preferences ?? [] {
+                preferences[preference.identity] = preference
+            }
+            if let overrides = spec.statusBar {
+                statusBar.merge(overrides) { _, new in new }
+            }
         }
 
         let composed = SimulatorStateProfile(
@@ -160,41 +180,15 @@ public struct SimulatorStateComposer: Sendable {
             kind: profile.kind,
             metadata: profile.metadata,
             target: profile.target,
-            spec: spec
+            spec: .init(
+                power: power,
+                eraseBeforeApply: eraseBeforeApply,
+                applications: applications.values.sorted { $0.bundleIdentifier < $1.bundleIdentifier },
+                preferences: preferences.values.sorted(by: PreferenceValue.ordered),
+                statusBar: statusBar.isEmpty ? nil : statusBar
+            )
         )
         try composed.validate()
         return composed
-    }
-
-    private func merge(
-        _ base: DesiredSimulatorState,
-        with layer: SimulatorStateLayerSpec
-    ) -> DesiredSimulatorState {
-        var applications = Dictionary(uniqueKeysWithValues: base.applications.map {
-            ($0.bundleIdentifier, $0)
-        })
-        for application in layer.applications ?? [] {
-            applications[application.bundleIdentifier] = application
-        }
-
-        var preferences = Dictionary(uniqueKeysWithValues: base.preferences.map {
-            ($0.identifier, $0)
-        })
-        for preference in layer.preferences ?? [] {
-            preferences[preference.identifier] = preference
-        }
-
-        var statusBar = base.statusBar ?? [:]
-        for (key, value) in layer.statusBar ?? [:] {
-            statusBar[key] = value
-        }
-
-        return DesiredSimulatorState(
-            power: layer.power ?? base.power,
-            eraseBeforeApply: layer.eraseBeforeApply ?? base.eraseBeforeApply,
-            applications: applications.values.sorted { $0.bundleIdentifier < $1.bundleIdentifier },
-            preferences: preferences.values.sorted { $0.identifier < $1.identifier },
-            statusBar: statusBar.isEmpty ? nil : statusBar
-        )
     }
 }

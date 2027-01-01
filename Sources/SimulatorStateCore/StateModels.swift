@@ -50,6 +50,15 @@ public struct SimulatorDevice: Codable, Equatable, Sendable {
         self.isAvailable = isAvailable
         self.dataPath = dataPath
     }
+
+    private static let invalidIDCharacters = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
+    // Offline fixtures can use symbolic IDs, but a selector could resolve to different devices at apply time.
+    package static func isConcreteID(_ value: String) -> Bool {
+        !value.isEmpty && !value.hasPrefix("-")
+            && value.rangeOfCharacter(from: invalidIDCharacters) == nil
+            && !["all", "booted"].contains(value.lowercased())
+    }
 }
 
 public struct SimulatorInventory: Codable, Equatable, Sendable {
@@ -120,6 +129,19 @@ public struct PreferenceValue: Codable, Equatable, Sendable {
     }
 
     public var identifier: String { "\(domain)::\(key)" }
+
+    // Either component can contain the display separator.
+    struct Identity: Hashable {
+        let domain: String
+        let key: String
+    }
+
+    var identity: Identity { Identity(domain: domain, key: key) }
+
+    static func ordered(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.domain == rhs.domain { return lhs.key < rhs.key }
+        return (lhs.identifier, lhs.domain) < (rhs.identifier, rhs.domain)
+    }
 }
 
 public struct SimulatorManagedState: Codable, Equatable, Sendable {
@@ -164,6 +186,31 @@ public struct SimulatorSnapshot: Codable, Equatable, Sendable {
         self.capabilities = capabilities
     }
 
+    public func validate() throws {
+        guard apiVersion == Self.schemaVersion else {
+            throw StateCoreError.unsupportedAPIVersion(apiVersion)
+        }
+        guard SimulatorDevice.isConcreteID(device.udid) else {
+            throw StateCoreError.invalidSnapshot("device.udid must identify one simulator")
+        }
+        guard state.power != .unchanged else {
+            throw StateCoreError.invalidSnapshot("state.power must be booted or shutdown")
+        }
+        var applications = Set<String>()
+        for app in state.applications {
+            guard !app.bundleIdentifier.isEmpty, applications.insert(app.bundleIdentifier).inserted else {
+                throw StateCoreError.invalidSnapshot("empty or duplicate application ID: \(app.bundleIdentifier)")
+            }
+        }
+        var preferences = Set<PreferenceValue.Identity>()
+        for preference in state.preferences {
+            guard !preference.domain.isEmpty, !preference.key.isEmpty,
+                  preferences.insert(preference.identity).inserted else {
+                throw StateCoreError.invalidSnapshot("empty or duplicate preference: \(preference.identifier)")
+            }
+        }
+    }
+
     public static let defaultCapabilities: [String: StateCapability] = [
         "power": StateCapability(support: .exact, readable: true, writable: true),
         "applications": StateCapability(support: .bestEffort, readable: true, writable: true),
@@ -184,7 +231,7 @@ public struct SimulatorSnapshot: Codable, Equatable, Sendable {
 
 public struct StateTimestamp: Sendable {
     public static func now() -> String {
-        ISO8601DateFormatter().string(from: Date())
+        Date().ISO8601Format()
     }
 }
 

@@ -9,12 +9,11 @@ class AwesomeIosSim < Formula
   depends_on macos: :ventura
 
   def install
-    package = "awesome-ios-sim-#{version}-macos-universal"
-    bin.install "#{package}/bin/ios-sim-state"
-    bin.install "#{package}/bin/ios-sim-state-mcp"
-    doc.install "#{package}/README.md"
-    doc.install "#{package}/README.zh-CN.md"
-    prefix.install "#{package}/RELEASE-METADATA.json"
+    package = buildpath/"awesome-ios-sim-#{version}-macos-universal"
+    package = buildpath unless package.directory?
+    bin.install package/"bin/ios-sim-state", package/"bin/ios-sim-state-mcp"
+    doc.install package/"README.md", package/"README.zh-CN.md"
+    prefix.install package/"RELEASE-METADATA.json"
   end
 
   test do

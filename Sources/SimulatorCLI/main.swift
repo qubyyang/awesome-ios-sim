@@ -6,75 +6,75 @@ import SimulatorStateCore
 private enum CLIError: Error, LocalizedError {
     case usage(String)
     case file(String)
-    case ambiguousTarget([String])
-    case invalidPlan(String)
 
     var errorDescription: String? {
         switch self {
         case let .usage(message): message
         case let .file(message): message
-        case let .ambiguousTarget(devices):
-            "Profile matches multiple simulators; pass --device with one of: \(devices.joined(separator: ", "))"
-        case let .invalidPlan(message): "Invalid plan: \(message)"
         }
     }
 }
 
-private struct DiffDocument: Encodable {
-    let profileName: String
-    let targetUDID: String
-    let hasChanges: Bool
-    let diff: [StateDiffEntry]
-    let warnings: [String]
+private enum Command: String {
+    case inventory, snapshot, presets, compose, diff, plan, apply
 }
 
 private struct Arguments {
-    let values: [String]
+    private(set) var values: [String: String] = [:]
+    private(set) var confirmed = false
+    private(set) var pretty = true
+    private var overlayOptions: [(option: String, value: String)] = []
 
-    var command: String? { values.first }
-
-    func contains(_ flag: String) -> Bool {
-        values.contains(flag)
-    }
-
-    func value(after option: String) throws -> String? {
-        guard let index = values.firstIndex(of: option) else { return nil }
-        let valueIndex = values.index(after: index)
-        guard valueIndex < values.endIndex, !values[valueIndex].hasPrefix("--") else {
-            throw CLIError.usage("\(option) requires a value")
+    init(command: Command, options: ArraySlice<String>) throws {
+        let allowed: Set<String>
+        switch command {
+        case .inventory, .presets: allowed = []
+        case .snapshot: allowed = ["--device"]
+        case .compose: allowed = ["--profile", "--layer", "--preset"]
+        case .diff, .plan: allowed = ["--profile", "--layer", "--preset", "--snapshot", "--device"]
+        case .apply: allowed = ["--plan", "--confirm", "--journal"]
         }
-        return values[valueIndex]
+
+        var iterator = options.makeIterator()
+        while let option = iterator.next() {
+            if option == "--compact" {
+                pretty = false
+                continue
+            }
+            guard allowed.contains(option) else {
+                throw CLIError.usage("Unexpected argument for \(command.rawValue): \(option)")
+            }
+            if option == "--confirm" {
+                confirmed = true
+                continue
+            }
+            guard let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") else {
+                throw CLIError.usage("\(option) requires a value")
+            }
+            if option == "--layer" || option == "--preset" {
+                overlayOptions.append((option, value))
+            } else {
+                guard values[option] == nil else { throw CLIError.usage("Duplicate option \(option)") }
+                values[option] = value
+            }
+        }
+        if values["--device"] != nil && values["--snapshot"] != nil {
+            throw CLIError.usage("Specify either --snapshot or --device")
+        }
     }
 
-    func requiredValue(after option: String) throws -> String {
-        guard let value = try value(after: option) else {
+    func requiredValue(_ option: String) throws -> String {
+        guard let value = values[option] else {
             throw CLIError.usage("Missing required option \(option)")
         }
         return value
     }
 
     func overlays() throws -> [SimulatorStateOverlay] {
-        var result: [SimulatorStateOverlay] = []
-        var index = values.startIndex
-        while index < values.endIndex {
-            let option = values[index]
-            guard option == "--layer" || option == "--preset" else {
-                index = values.index(after: index)
-                continue
-            }
-            let valueIndex = values.index(after: index)
-            guard valueIndex < values.endIndex, !values[valueIndex].hasPrefix("--") else {
-                throw CLIError.usage("\(option) requires a value")
-            }
-            if option == "--preset" {
-                result.append(.preset(values[valueIndex]))
-            } else {
-                let layer = try StateCodec.decodeLayer(from: readData(path: values[valueIndex]))
-                result.append(.layer(layer))
-            }
-            index = values.index(after: valueIndex)
+        try overlayOptions.map { option, value in
+            if option == "--preset" { return .preset(value) }
+            return .layer(try StateCodec.decodeLayer(from: readData(path: value)))
         }
-        return result
     }
 }
 
@@ -120,25 +120,25 @@ private func emit<T: Encodable>(_ value: T, pretty: Bool) throws {
     FileHandle.standardOutput.write(Data("\n".utf8))
 }
 
-private func writeJournal(_ report: PlanExecutionReport, path: String) throws {
-    let url = URL(fileURLWithPath: path)
+private func checkJournalDestination(_ url: URL) throws {
+    guard !url.hasDirectoryPath else {
+        throw CLIError.file("Expected a journal file, got a directory: \(url.path)")
+    }
+    // Test the same atomic write in the destination directory without touching a previous report.
+    let probe = url.deletingLastPathComponent().appendingPathComponent(".ios-sim-state-\(UUID().uuidString)")
+    do {
+        try Data().write(to: probe, options: .atomic)
+        try FileManager.default.removeItem(at: probe)
+    } catch {
+        throw CLIError.file("Could not prepare journal \(url.path): \(error.localizedDescription)")
+    }
+}
+
+private func writeJournal(_ report: PlanExecutionReport, to url: URL) throws {
     do {
         try StateCodec.encode(report).write(to: url, options: .atomic)
     } catch {
         throw CLIError.file("Could not write journal \(url.path): \(error.localizedDescription)")
-    }
-}
-
-private func validate(_ plan: SimulatorStatePlan) throws {
-    guard !plan.targetUDID.isEmpty else {
-        throw CLIError.invalidPlan("targetUDID is empty")
-    }
-    guard plan.operations.allSatisfy({ $0.targetUDID == plan.targetUDID }) else {
-        throw CLIError.invalidPlan("every operation must target plan.targetUDID")
-    }
-    let ids = plan.operations.map(\.id)
-    guard Set(ids).count == ids.count else {
-        throw CLIError.invalidPlan("operation IDs must be unique")
     }
 }
 
@@ -147,101 +147,83 @@ private func resolveSnapshot(
     profile: SimulatorStateProfile,
     client: SimctlClient
 ) throws -> SimulatorSnapshot {
-    if let path = try arguments.value(after: "--snapshot") {
+    if let path = arguments.values["--snapshot"] {
         return try StateCodec.decodeSnapshot(from: readData(path: path))
     }
-
-    if let explicitUDID = try arguments.value(after: "--device") {
-        return try client.snapshot(udid: explicitUDID)
-    }
-    if let profileUDID = profile.target.udid {
-        return try client.snapshot(udid: profileUDID)
-    }
-
-    let matches = try client.inventory().devices.filter(profile.target.matches)
-    guard !matches.isEmpty else {
-        throw SimctlDriverError.deviceNotFound("no device matches profile selector")
-    }
-    guard matches.count == 1 else {
-        throw CLIError.ambiguousTarget(matches.map { "\($0.name) (\($0.udid))" })
-    }
-    return try client.snapshot(udid: matches[0].udid)
+    return try client.planningSnapshot(for: profile, udid: arguments.values["--device"])
 }
 
 private func run() throws {
-    let arguments = Arguments(values: Array(CommandLine.arguments.dropFirst()))
-    if arguments.values.isEmpty || arguments.contains("--help") || arguments.command == "help" {
+    let input = CommandLine.arguments.dropFirst()
+    guard let name = input.first, !input.contains("--help"), name != "help" else {
         print(help)
         return
     }
-    if arguments.contains("--version") || arguments.command == "version" {
+    if input.contains("--version") || name == "version" {
         print(AwesomeIOSSim.version)
         return
     }
 
-    let pretty = !arguments.contains("--compact")
+    guard let command = Command(rawValue: name) else {
+        throw CLIError.usage("Unknown command: \(name)\n\n\(help)")
+    }
+    let arguments = try Arguments(command: command, options: input.dropFirst())
+    let pretty = arguments.pretty
     let client = SimctlClient()
-    switch arguments.command {
-    case "inventory":
+    switch command {
+    case .inventory:
         try emit(client.inventory(), pretty: pretty)
 
-    case "snapshot":
-        let udid = try arguments.requiredValue(after: "--device")
+    case .snapshot:
+        let udid = try arguments.requiredValue("--device")
         try emit(client.snapshot(udid: udid), pretty: pretty)
 
-    case "presets":
+    case .presets:
         try emit(SimulatorStatePresetCatalog.descriptors, pretty: pretty)
 
-    case "compose", "diff", "plan":
-        let profilePath = try arguments.requiredValue(after: "--profile")
+    case .compose, .diff, .plan:
+        let profilePath = try arguments.requiredValue("--profile")
         let baseProfile = try StateCodec.decodeProfile(from: readData(path: profilePath))
         let profile = try SimulatorStateComposer().compose(
             profile: baseProfile,
             overlays: arguments.overlays()
         )
-        if arguments.command == "compose" {
+        if command == .compose {
             try emit(profile, pretty: pretty)
             return
         }
         let snapshot = try resolveSnapshot(arguments: arguments, profile: profile, client: client)
-        let plan = try StatePlanner().makePlan(profile: profile, current: snapshot)
-        if arguments.command == "diff" {
-            try emit(
-                DiffDocument(
-                    profileName: plan.profileName,
-                    targetUDID: plan.targetUDID,
-                    hasChanges: plan.hasChanges,
-                    diff: plan.diff,
-                    warnings: plan.warnings
-                ),
-                pretty: pretty
-            )
+        let planner = StatePlanner()
+        if command == .diff {
+            try emit(planner.makeDiff(profile: profile, current: snapshot), pretty: pretty)
         } else {
-            try emit(plan, pretty: pretty)
+            try emit(planner.makePlan(profile: profile, current: snapshot), pretty: pretty)
         }
 
-    case "apply":
-        let planPath = try arguments.requiredValue(after: "--plan")
+    case .apply:
+        let planPath = try arguments.requiredValue("--plan")
         let plan = try StateCodec.decodePlan(from: readData(path: planPath))
-        try validate(plan)
+        let journal = arguments.values["--journal"].map { URL(fileURLWithPath: $0) }
+        if arguments.confirmed, let journal {
+            try checkJournalDestination(journal)
+        }
         let report = try SimulatorPlanApplier(controller: client).apply(
             plan,
-            confirmed: arguments.contains("--confirm")
+            confirmed: arguments.confirmed
         )
-        if let journalPath = try arguments.value(after: "--journal") {
-            try writeJournal(report, path: journalPath)
+        // Save before writing to a pipe, but still emit the report if the final write fails.
+        let saved = Result {
+            if let journal { try writeJournal(report, to: journal) }
         }
         try emit(report, pretty: pretty)
+        try saved.get()
         if report.status == .failed { exit(2) }
-
-    default:
-        throw CLIError.usage("Unknown command: \(arguments.command ?? "")\n\n\(help)")
     }
 }
 
 do {
     try run()
 } catch {
-    FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))
+    FileHandle.standardError.write(Data("error: \(StateCodec.errorMessage(error))\n".utf8))
     exit(1)
 }

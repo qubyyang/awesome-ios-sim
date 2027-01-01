@@ -34,6 +34,87 @@ import SimulatorStateCore
     #expect(error["code"] == .integer(-32602))
 }
 
+@Test func clientInfoIsOptionalAndValidatedWhenProvided() throws {
+    let server = MCPServer(toolHandler: NoopToolHandler())
+    var meta: [String: JSONValue] = [
+        "io.modelcontextprotocol/protocolVersion": .string(MCPServer.currentVersion),
+        "io.modelcontextprotocol/clientCapabilities": .object([:]),
+    ]
+    let valid = try send(server, method: "tools/list", params: ["_meta": .object(meta)])
+    #expect(valid["result"] != nil)
+    meta["io.modelcontextprotocol/clientInfo"] = .object(["name": .string("test")])
+    let invalid = try send(server, method: "tools/list", params: ["_meta": .object(meta)])
+    #expect(try object(invalid["error"])["code"] == .integer(-32602))
+}
+
+@Test func distinguishesParseErrorsInvalidRequestsAndNotifications() throws {
+    let server = MCPServer(toolHandler: NoopToolHandler())
+    let cases: [(String, Int, JSONValue?)] = [
+        ("{", -32700, nil),
+        (#"{"jsonrpc":"2.0","id":1}"#, -32600, .integer(1)),
+        (#"{"method":"ping","id":"invalid"}"#, -32600, .string("invalid")),
+        (#"{"jsonrpc":"2.0","method":"ping","id":null}"#, -32600, nil),
+        (#"{"jsonrpc":"2.0","method":"ping","id":true}"#, -32600, nil),
+        (#"{"jsonrpc":"2.0","method":"ping","id":1,"params":[]}"#, -32602, .integer(1)),
+    ]
+    for (line, code, id) in cases {
+        let data = try #require(server.handle(line: Data(line.utf8)))
+        let response = try JSONDecoder().decode([String: JSONValue].self, from: data)
+        #expect(response["id"] == id)
+        #expect(try object(response["error"])["code"] == .integer(code))
+    }
+    let notification = #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    #expect(server.handle(line: Data(notification.utf8)) == nil)
+    let ping = try send(server, method: "ping", params: currentParams(), id: .string("next"))
+    #expect(ping["id"] == .string("next"))
+    #expect(try object(ping["result"])["resultType"] == .string("complete"))
+}
+
+@Test func versionMismatchIncludesRequestedAndSupportedVersions() throws {
+    let server = MCPServer(toolHandler: NoopToolHandler())
+    let response = try send(server, method: "ping", params: ["_meta": .object([
+        "io.modelcontextprotocol/protocolVersion": .string("unknown"),
+        "io.modelcontextprotocol/clientCapabilities": .object([:]),
+    ])])
+    let error = try object(response["error"])
+    let data = try object(error["data"])
+    #expect(error["code"] == .integer(-32022))
+    #expect(data["requested"] == .string("unknown"))
+    #expect(try array(data["supported"]).contains(.string(MCPServer.currentVersion)))
+}
+
+@Test func presetOutputMatchesTheAdvertisedSchemaAcrossProtocolVersions() throws {
+    let server = MCPServer(toolHandler: SimulatorToolService(controller: MCPStubController()))
+    let expected = try encodedValue(SimulatorStatePresetCatalog.descriptors)
+    for version in [MCPServer.currentVersion] + MCPServer.legacyVersions {
+        let modern = version == MCPServer.currentVersion
+        if !modern {
+            _ = try send(server, method: "initialize", params: ["protocolVersion": .string(version)])
+        }
+        var params = modern ? currentParams() : ["_meta": .object(["progressToken": .integer(1)])]
+        let list = try send(server, method: "tools/list", params: params)
+        let tools = try array(object(list["result"])["tools"]).map { try object($0) }
+        let definition = try #require(tools.first { $0["name"] == .string("simulator_presets") })
+        #expect(try object(definition["outputSchema"])["type"] == .string(modern ? "array" : "object"))
+        params["name"] = .string("simulator_presets")
+        let response = try send(server, method: "tools/call", params: params)
+        let result = try object(response["result"])
+        let structured = modern ? expected : JSONValue.object(["result": expected])
+        #expect(result["structuredContent"] == structured)
+        if version == "2024-11-05" {
+            let content = try array(result["content"])
+            let text = try #require(try object(content.last)["text"]?.stringValue)
+            #expect(try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) == structured)
+        }
+        params["arguments"] = .object(["typo": .bool(true)])
+        let invalid = try send(server, method: "tools/call", params: params)
+        let failure = try object(invalid["result"])
+        #expect(failure["isError"] == .bool(true))
+        #expect(failure["structuredContent"] == nil)
+        #expect(try object(array(failure["content"]).first)["text"]?.stringValue?.contains("typo") == true)
+    }
+}
+
 @Test func legacyInitializeEnablesHandshakeEraRequests() throws {
     let server = MCPServer(toolHandler: NoopToolHandler())
     let initialize = try send(server, method: "initialize", params: [
@@ -79,6 +160,19 @@ import SimulatorStateCore
     #expect(try object(dryRunResult["structuredContent"])["status"] == .string("dryRun"))
     #expect(controller.executionCount == 0)
 
+    for args: [String: JSONValue] in [
+        ["plan": planValue, "confirm": .bool(true), "extra": .bool(true)],
+        ["plan": planValue, "confirm": .string("true")],
+        ["plan": planValue, "confirm": .integer(1)],
+        ["plan": planValue, "confirm": .null],
+    ] {
+        let response = try send(server, method: "tools/call", params: currentParams(merging: [
+            "name": .string("simulator_apply"), "arguments": .object(args),
+        ]))
+        #expect(try object(response["result"])["isError"] == .bool(true))
+        #expect(controller.executionCount == 0)
+    }
+
     let applyParams = currentParams(merging: [
         "name": .string("simulator_apply"),
         "arguments": .object(["plan": planValue, "confirm": .bool(true)]),
@@ -87,6 +181,53 @@ import SimulatorStateCore
     let appliedResult = try object(applied["result"])
     #expect(try object(appliedResult["structuredContent"])["status"] == .string("succeeded"))
     #expect(controller.executionCount == 1)
+}
+
+@Test func malformedSnapshotIsAToolErrorAndServerRemainsUsable() throws {
+    let server = MCPServer(toolHandler: SimulatorToolService(controller: MCPStubController()))
+    let app = InstalledApplication(bundleIdentifier: "com.example")
+    let snapshot = SimulatorSnapshot(
+        device: .init(udid: "DEVICE", name: "Test", state: .shutdown, runtimeIdentifier: "ios"),
+        state: .init(power: .shutdown, applications: [app, app])
+    )
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "duplicate"), target: .init(udid: "DEVICE"),
+        spec: .init(applications: [.init(bundleIdentifier: app.bundleIdentifier)])
+    )
+    let arguments = try ["profile": encodedValue(profile), "snapshot": encodedValue(snapshot)]
+    let response = try send(server, method: "tools/call", params: currentParams(merging: [
+        "name": .string("simulator_plan"), "arguments": .object(arguments),
+    ]))
+    let result = try object(response["result"])
+    #expect(result["isError"] == .bool(true))
+    #expect(try object(result["structuredContent"])["error"]?.stringValue?.contains("duplicate") == true)
+    let ping = try send(server, method: "ping", params: currentParams())
+    #expect(ping["result"] != nil)
+}
+
+@Test func simulatorPlanReportsInvalidNestedFieldsWithoutReadingLiveState() throws {
+    let controller = MCPStubController()
+    let server = MCPServer(toolHandler: SimulatorToolService(controller: controller))
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "typed"), target: .init(udid: "DEVICE"), spec: .init()
+    )
+    let invalid: [([String: JSONValue], String)] = [
+        (["snapshot": .null], "params.arguments.snapshot"),
+        (["snapshot": .object([:]), "udid": .string("DEVICE")], "either snapshot or udid"),
+        (["overlays": .array([.object(["preset": .integer(1)])])], "overlays[0].preset"),
+        (["overlays": .null], "params.arguments.overlays"),
+    ]
+    for (options, field) in invalid {
+        var arguments = options
+        arguments["profile"] = try encodedValue(profile)
+        let response = try send(server, method: "tools/call", params: currentParams(merging: [
+            "name": .string("simulator_plan"), "arguments": .object(arguments),
+        ]))
+        let result = try object(response["result"])
+        #expect(result["isError"] == .bool(true))
+        #expect(try object(result["structuredContent"])["error"]?.stringValue?.contains(field) == true)
+    }
+    #expect(controller.readCount == 0)
 }
 
 @Test func simulatorPlanRejectsUnknownProfileFieldsBeforeLiveRead() throws {
@@ -107,6 +248,7 @@ import SimulatorStateCore
 
     #expect(result["isError"] == .bool(true))
     #expect(try object(result["structuredContent"])["error"]?.stringValue?.contains("unknown field") == true)
+    #expect(controller.readCount == 0)
 }
 
 @Test func simulatorComposeAppliesOrderedOverlaysWithoutLiveReads() throws {
@@ -233,22 +375,26 @@ private struct NoopToolHandler: MCPToolHandling {
         ),
     ]
 
-    func call(name: String, arguments: [String: JSONValue]) -> MCPToolInvocationResult {
-        .init(text: "ok", structuredContent: .object(["ok": .bool(true)]), isError: false)
+    func call(name: String, arguments: SimulatorToolArguments) -> MCPToolInvocationResult {
+        .init(text: "ok", structuredContent: JSONValue.object(["ok": .bool(true)]), isError: false)
     }
 }
 
 private final class MCPStubController: SimulatorControlling, @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
+    private var reads = 0
 
     var executionCount: Int { lock.withLock { count } }
+    var readCount: Int { lock.withLock { reads } }
 
     func inventory() throws -> SimulatorInventory {
-        SimulatorInventory(runtimes: [], devices: [])
+        lock.withLock { reads += 1 }
+        return SimulatorInventory(runtimes: [], devices: [])
     }
 
     func snapshot(udid: String) throws -> SimulatorSnapshot {
+        lock.withLock { reads += 1 }
         throw SimctlDriverError.deviceNotFound(udid)
     }
 

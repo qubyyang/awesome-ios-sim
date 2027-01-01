@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +14,9 @@ test('package manifest declares an installable DSH bundle', async () => {
   assert.equal(manifest.name, '@qubyyang/awesome-ios-sim')
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(manifest.exports['./dsh-plugin'], './dsh-plugin/index.js')
+  for (const path of ['Package.swift', 'Sources', 'Tests']) {
+    assert.ok(manifest.files.includes(path), 'Missing Swift package content: ' + path)
+  }
   assert.ok(manifest.keywords.includes('dsh-plugin'))
   assert.deepEqual(manifest.os, ['darwin'])
 })
@@ -57,6 +61,21 @@ test('existing package-local release binary is preferred', () => {
 
   assert.equal(launch.command, '/package/.build/release/ios-sim-state-mcp')
   assert.deepEqual(launch.args, [])
+})
+
+test('prebuilt detection checks the file type and execute permission', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'ios-sim-plugin-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const binary = join(root, '.build', 'release', 'ios-sim-state-mcp')
+  const launch = () => resolveMcpLaunch({ packagePath: root })
+  assert.equal(launch().command, 'swift')
+  await mkdir(binary, { recursive: true })
+  assert.equal(launch().command, 'swift')
+  await rm(binary, { recursive: true })
+  await writeFile(binary, 'fixture', { mode: 0o600 })
+  assert.equal(launch().command, 'swift')
+  await chmod(binary, 0o700)
+  assert.equal(launch().command, binary)
 })
 
 test('source checkout falls back to a shell-free swift run argument vector', () => {

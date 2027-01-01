@@ -7,6 +7,22 @@ public enum StateDiffKind: String, Codable, Sendable {
     case unsupported
 }
 
+package struct DiffDocument: Encodable, Sendable {
+    let profileName: String
+    let targetUDID: String
+    let hasChanges: Bool
+    package let diff: [StateDiffEntry]
+    package let warnings: [String]
+
+    init(profileName: String, targetUDID: String, diff: [StateDiffEntry], warnings: [String]) {
+        self.profileName = profileName
+        self.targetUDID = targetUDID
+        hasChanges = !diff.isEmpty
+        self.diff = diff
+        self.warnings = warnings
+    }
+}
+
 public struct StateDiffEntry: Codable, Equatable, Sendable {
     public let path: String
     public let kind: StateDiffKind
@@ -27,6 +43,16 @@ public struct StateDiffEntry: Codable, Equatable, Sendable {
         self.desired = desired
         self.note = note
     }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        path = try fields.decode(String.self, forKey: .path)
+        kind = try fields.decode(StateDiffKind.self, forKey: .kind)
+        // An explicit JSON null means deletion. An omitted value means unknown.
+        current = try fields.decodeIfIncluded(JSONValue.self, forKey: .current)
+        desired = try fields.decodeIfIncluded(JSONValue.self, forKey: .desired)
+        note = try fields.decodeIfPresent(String.self, forKey: .note)
+    }
 }
 
 public enum SimulatorOperationAction: String, Codable, Sendable {
@@ -39,6 +65,14 @@ public enum SimulatorOperationAction: String, Codable, Sendable {
     case terminateApplication
     case setPreference
     case setStatusBar
+
+    var risk: OperationRisk {
+        switch self {
+        case .erase, .uninstallApplication: .destructive
+        case .boot, .shutdown, .installApplication, .launchApplication,
+             .terminateApplication, .setPreference, .setStatusBar: .reversible
+        }
+    }
 }
 
 public enum OperationRisk: String, Codable, Comparable, Sendable {
@@ -113,5 +147,23 @@ public struct SimulatorStatePlan: Codable, Equatable, Sendable {
 
     public var hasChanges: Bool { !diff.isEmpty }
     public var requiresConfirmation: Bool { operations.contains { $0.requiresConfirmation } }
-    public var maximumRisk: OperationRisk { operations.map(\.risk).max() ?? .readOnly }
+    public var maximumRisk: OperationRisk { operations.lazy.map(\.risk).max() ?? .readOnly }
+
+    public func validate() throws {
+        guard SimulatorDevice.isConcreteID(targetUDID) else {
+            throw StateCoreError.invalidPlan("targetUDID must identify one simulator")
+        }
+        var ids = Set<String>()
+        for operation in operations {
+            guard operation.targetUDID == targetUDID else {
+                throw StateCoreError.invalidPlan("every operation must target plan.targetUDID")
+            }
+            guard !operation.id.isEmpty, ids.insert(operation.id).inserted else {
+                throw StateCoreError.invalidPlan("operation IDs must be non-empty and unique")
+            }
+            guard operation.requiresConfirmation, operation.risk >= operation.action.risk else {
+                throw StateCoreError.invalidPlan("operation \(operation.id) understates its risk or confirmation requirement")
+            }
+        }
+    }
 }

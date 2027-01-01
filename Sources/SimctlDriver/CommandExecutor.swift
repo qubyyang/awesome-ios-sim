@@ -58,14 +58,13 @@ public struct FoundationCommandExecutor: CommandExecuting {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutHandle
         process.standardError = stderrHandle
 
         do {
             try process.run()
             process.waitUntilExit()
-            try stdoutHandle.synchronize()
-            try stderrHandle.synchronize()
         } catch {
             throw SimctlDriverError.processLaunch(executable, error.localizedDescription)
         }

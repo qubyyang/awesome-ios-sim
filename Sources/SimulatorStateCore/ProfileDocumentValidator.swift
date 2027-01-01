@@ -1,88 +1,90 @@
 import Foundation
 
-/// Enforces the JSON document shape that Codable intentionally ignores.
-/// Semantic value constraints remain in `SimulatorStateProfile.validate()`.
-enum ProfileDocumentValidator {
-    static func validate(_ data: Data) throws {
-        let value = try JSONDecoder().decode(JSONValue.self, from: data)
-        guard case let .object(root) = value else {
-            throw StateCoreError.invalidProfile("document root must be an object")
-        }
+/// Inspect the keys on the same decoder used by the model. This keeps unknown
+/// fields visible without parsing and materializing a second JSON value tree.
+package struct ProfileDocument<Value: Decodable>: Decodable {
+    package let value: Value
 
-        try rejectUnknownKeys(
+    package init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: DocumentKey.self)
+        let isLayer = Value.self == SimulatorStateLayer.self
+        try Self.validate(
             root,
-            allowed: ["apiVersion", "kind", "metadata", "target", "spec"],
+            allowed: isLayer
+                ? ["apiVersion", "kind", "metadata", "spec"]
+                : ["apiVersion", "kind", "metadata", "target", "spec"],
             path: "$"
         )
-        try validateObject(root["metadata"], allowed: ["name", "description"], path: "metadata")
-        try validateObject(root["target"], allowed: ["udid", "name", "runtime"], path: "target")
-
-        try validateSpec(root["spec"])
-    }
-
-    static func validateLayer(_ data: Data) throws {
-        let value = try JSONDecoder().decode(JSONValue.self, from: data)
-        guard case let .object(root) = value else {
-            throw StateCoreError.invalidProfile("document root must be an object")
-        }
-
-        try rejectUnknownKeys(
-            root,
-            allowed: ["apiVersion", "kind", "metadata", "spec"],
-            path: "$"
+        try Self.validate(
+            root.nestedContainer(keyedBy: DocumentKey.self, forKey: "metadata"),
+            allowed: ["name", "description"], path: "metadata"
         )
-        try validateObject(root["metadata"], allowed: ["name", "description"], path: "metadata")
-        try validateSpec(root["spec"])
-    }
-
-    private static func validateSpec(_ value: JSONValue?) throws {
-        guard case let .object(spec)? = value else { return }
-        try rejectUnknownKeys(
+        if !isLayer {
+            try Self.validate(
+                root.nestedContainer(keyedBy: DocumentKey.self, forKey: "target"),
+                allowed: ["udid", "name", "runtime"], path: "target"
+            )
+        }
+        let spec = try root.nestedContainer(keyedBy: DocumentKey.self, forKey: "spec")
+        try Self.validate(
             spec,
             allowed: ["power", "eraseBeforeApply", "applications", "preferences", "statusBar"],
             path: "spec"
         )
 
-        if case let .array(applications)? = spec["applications"] {
-            for (index, application) in applications.enumerated() {
-                try validateObject(
-                    application,
+        if spec.contains("applications") {
+            var applications = try spec.nestedUnkeyedContainer(forKey: "applications")
+            while !applications.isAtEnd {
+                let index = applications.currentIndex
+                try Self.validate(
+                    applications.nestedContainer(keyedBy: DocumentKey.self),
                     allowed: ["bundleIdentifier", "sourcePath", "presence", "running", "launchArguments"],
                     path: "spec.applications[\(index)]"
                 )
             }
         }
 
-        if case let .array(preferences)? = spec["preferences"] {
-            for (index, preference) in preferences.enumerated() {
-                try validateObject(
-                    preference,
+        if spec.contains("preferences") {
+            var preferences = try spec.nestedUnkeyedContainer(forKey: "preferences")
+            while !preferences.isAtEnd {
+                let index = preferences.currentIndex
+                try Self.validate(
+                    preferences.nestedContainer(keyedBy: DocumentKey.self),
                     allowed: ["domain", "key", "value"],
+                    nullable: "value",
                     path: "spec.preferences[\(index)]"
                 )
             }
         }
+        value = try Value(from: decoder)
     }
 
-    private static func validateObject(
-        _ value: JSONValue?,
+    private static func validate(
+        _ object: KeyedDecodingContainer<DocumentKey>,
         allowed: Set<String>,
+        nullable: String? = nil,
         path: String
     ) throws {
-        guard case let .object(object)? = value else { return }
-        try rejectUnknownKeys(object, allowed: allowed, path: path)
-    }
-
-    private static func rejectUnknownKeys(
-        _ object: [String: JSONValue],
-        allowed: Set<String>,
-        path: String
-    ) throws {
-        let unknown = Set(object.keys).subtracting(allowed).sorted()
-        guard unknown.isEmpty else {
+        let keys = object.allKeys
+        let unknown = keys.compactMap { allowed.contains($0.stringValue) ? nil : $0.stringValue }
+        if !unknown.isEmpty {
             throw StateCoreError.invalidProfile(
-                "unknown field\(unknown.count == 1 ? "" : "s") at \(path): \(unknown.joined(separator: ", "))"
+                "unknown field\(unknown.count == 1 ? "" : "s") at \(path): \(unknown.sorted().joined(separator: ", "))"
             )
         }
+        for key in keys where key.stringValue != nullable {
+            if try object.decodeNil(forKey: key) {
+                throw StateCoreError.invalidProfile("\(path).\(key.stringValue) must not be null")
+            }
+        }
     }
+}
+
+package struct DocumentKey: CodingKey, ExpressibleByStringLiteral {
+    package let stringValue: String
+    package var intValue: Int? { nil }
+
+    package init(stringValue: String) { self.stringValue = stringValue }
+    package init(stringLiteral value: String) { self.init(stringValue: value) }
+    package init?(intValue: Int) { return nil }
 }

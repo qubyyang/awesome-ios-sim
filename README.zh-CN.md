@@ -141,7 +141,10 @@ swift run ios-sim-state apply \
   --journal simulator.report.json
 ```
 
-`apply` 在第一条失败操作处停止。每条回执包含实际参数数组、退出码、stdout、stderr 和时间戳。
+`apply` 会检查整份计划的目标设备、操作 ID、风险标注、确认要求和命令参数。加上 `--confirm` 后，
+还会在第一条操作前检查所有安装包是否可读。指定 `--journal` 时，会在日志目录试写，检查能否原子写入。
+若安装包不可用，会返回失败报告，回执列表为空。
+执行时遇到首条失败操作就会停止。每条回执包含命令参数、退出码、输出和时间戳。
 
 ## 状态 Profile
 
@@ -179,10 +182,17 @@ Profile 是经过 [`schemas/v1alpha1/simulator-state.schema.json`](schemas/v1alp
 }
 ```
 
-`power: "unchanged"` 会在临时操作结束后恢复原始电源状态。需要 erase 时，会先关闭已启动设备；
-boot 后会等待 `simctl bootstatus -b` 完成，再执行依赖操作。
-Profile 使用严格解码：未知字段与空标识符会被拒绝。`statusBar` 只接受公开的 `simctl status_bar`
-覆盖项，并会在生成 Plan 前检查枚举值和数值范围。
+`power: "unchanged"` 会在临时操作结束后恢复原始电源状态。只有实际需要在线执行的操作才会触发临时开机。
+使用 `eraseBeforeApply` 时，规划器会先安排关机和抹除，再从清空后的状态重新规划。需要重装的应用应提供
+`sourcePath`。开机后会等待 `simctl bootstatus -b` 完成，再执行依赖操作。
+
+需要使用默认值时请省略可选字段。只有偏好的 `value` 可以写成 JSON `null`，表示删除该键。
+偏好数组会保留每个元素的字符串、布尔值和数字类型。解码时会拒绝未知字段与空标识符，并检查 `statusBar`
+支持的覆盖项、枚举值和数值范围。
+
+对已开机的模拟器做实时规划时，驱动会为每个托管偏好域尝试一次 `defaults export`，只保留 Profile 中指定的键。
+已匹配的值和确认已删除的键会跳过。读取失败时，计划会保留请求的写入操作。执行删除前会再次检查键是否存在，
+方便重复执行已保存的计划。
 
 ### 可复用 Layer 与 Preset
 
@@ -190,10 +200,9 @@ Profile 使用严格解码：未知字段与空标识符会被拒绝。`statusBa
 并且刻意不允许 `target`。`compose`、`diff`、`plan` 都可接受 `--layer <file>` 和 `--preset <name>`；
 两种参数可以重复、交错，并严格按照出现顺序合并。基础 Profile 的 Metadata 与 Target 保持不变。
 
-合并规则是确定性的：标量由后者覆盖；应用按 `bundleIdentifier` 替换同名项；Preference 按
-`domain` + `key` 替换；状态栏按字段合并。合成结果中的应用和 Preference 数组会稳定排序。
-字段缺失表示“不发表意见”；需要卸载应用时使用 `presence: "absent"`。`v1alpha1` 暂不提供通用的
-删除/Tombstone 操作符。
+后面的覆盖层会替换标量值，按 `bundleIdentifier` 替换应用，按 `domain` + `key` 替换偏好，并逐项合并状态栏字段。
+应用覆盖层后，合成结果会对应用和偏好数组做稳定排序。覆盖层为空时，保留基础 Profile 的原始顺序。
+省略的字段沿用前面的值。需要卸载应用时使用 `presence: "absent"`。
 
 内置 Preset 包括 `booted`、`clean-status-bar` 和 `shutdown`。运行 `ios-sim-state presets` 可查看说明；
 完整 Layer 示例见 [`Examples/ui-tests.layer.json`](Examples/ui-tests.layer.json)。
@@ -206,12 +215,13 @@ Profile 使用严格解码：未知字段与空标识符会被拒绝。`statusBa
 | `snapshot --device <UDID>` | 否 | 采集托管状态与能力元数据。 |
 | `presets` | 否 | 列出内置可复用 Preset。 |
 | `compose --profile <file> [overlays]` | 否 | 按顺序合并 Layer 与 Preset，生成完整 Profile。 |
-| `diff --profile <file> [overlays] [--snapshot <file>]` | 否 | 显示期望状态和当前状态的差异。 |
+| `diff --profile <file> [overlays] [--snapshot <file> \| --device <UDID>]` | 否 | 显示期望状态和当前状态的差异。 |
 | `plan --profile <file> [overlays] [--snapshot <file> \| --device <UDID>]` | 否 | 生成有序操作计划。 |
 | `apply --plan <file>` | 否 | 返回 dry-run 报告。 |
 | `apply --plan <file> --confirm` | 是 | 串行执行已审查的 plan。 |
 
-所有面向机器的输出都是 JSON；使用 `--compact` 可输出单行 JSON。
+所有面向机器的输出都是 JSON，使用 `--compact` 可输出单行 JSON。离线规划用 `--snapshot`，指定实时设备用
+`--device`，两者互斥。CLI 会拒绝未知选项和重复的文件或设备选择参数。`--layer` 与 `--preset` 支持重复、交错使用。
 
 ## MCP 与 AI Agent
 
@@ -266,7 +276,7 @@ Harness 会桥接现有 MCP Server，并公开 `mcp__ios_sim__simulator_inventor
 | 电源 | 是 | 是 | Exact |
 | 已安装应用 | `listapps` 可用时可读 | 是 | Best effort |
 | 应用运行状态 | `simctl` 不提供完整读取 | Launch/terminate | Best effort |
-| 托管 Preference Key | 无通用回读 | 标量与标量数组 | Best effort |
+| 托管偏好键 | 实时规划时读取已开机设备上的指定键 | 标量、标量数组与删除 | Best effort |
 | 状态栏覆盖 | 无完整回读 | 是，取决于 Runtime | Best effort |
 | Erase | 不适用 | 是，显式破坏性操作 | Exact mutation |
 
@@ -296,10 +306,11 @@ macOS 工具，提供强类型 `Codable` 模型，并与 iOS 工具链保持一�
 ## 开发
 
 ```bash
-swift build
+swift build -c release
 swift test
 npm ci
 npm test
+npm run test:offline
 npm run pack:check
 swift run ios-sim-state plan \
   --profile Examples/ui-tests.profile.json \

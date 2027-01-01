@@ -74,6 +74,25 @@ private let device = SimulatorDevice(
     #expect(profile.spec.applications[0].launchArguments.isEmpty)
 }
 
+@Test func onlyPreferenceValuesAcceptExplicitNull() throws {
+    let specs = [
+        #"{"power":null}"#,
+        #"{"eraseBeforeApply":null}"#,
+        #"{"applications":[{"bundleIdentifier":"app","running":null}]}"#,
+        #"{"preferences":null}"#,
+        #"{"statusBar":null}"#,
+    ]
+    for spec in specs {
+        let profile = #"{"apiVersion":"awesome-ios-sim/v1alpha1","kind":"SimulatorState","metadata":{"name":"x"},"target":{"udid":"DEVICE"},"spec":\#(spec)}"#
+        let layer = #"{"apiVersion":"awesome-ios-sim/v1alpha1","kind":"SimulatorStateLayer","metadata":{"name":"x"},"spec":\#(spec)}"#
+        #expect(throws: StateCoreError.self) { try StateCodec.decodeProfile(from: Data(profile.utf8)) }
+        #expect(throws: StateCoreError.self) { try StateCodec.decodeLayer(from: Data(layer.utf8)) }
+    }
+    let deletion = #"{"apiVersion":"awesome-ios-sim/v1alpha1","kind":"SimulatorStateLayer","metadata":{"name":"x"},"spec":{"preferences":[{"domain":"x","key":"y","value":null}]}}"#
+    let layer = try StateCodec.decodeLayer(from: Data(deletion.utf8))
+    #expect(layer.spec.preferences?.first?.value == .null)
+}
+
 @Test func profileDecoderRejectsUnknownFieldsAtEveryManagedLevel() {
     let documents = [
         #"{"apiVersion":"awesome-ios-sim/v1alpha1","kind":"SimulatorState","metadata":{"name":"x"},"target":{"udid":"DEVICE"},"spec":{},"typo":true}"#,
@@ -149,6 +168,20 @@ private let device = SimulatorDevice(
         )
         #expect(throws: StateCoreError.self) { try profile.validate() }
     }
+}
+
+@Test func compositionWithoutOverlaysPreservesOriginalOrder() throws {
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "base"), target: .init(udid: device.udid),
+        spec: .init(
+            applications: [.init(bundleIdentifier: "z"), .init(bundleIdentifier: "a")],
+            preferences: [
+                .init(domain: "example", key: "z", value: .integer(1)),
+                .init(domain: "example", key: "a", value: .integer(2)),
+            ]
+        )
+    )
+    #expect(try SimulatorStateComposer().compose(profile: profile, overlays: []) == profile)
 }
 
 @Test func layersComposeInOrderWithStableKeyedCollections() throws {
@@ -333,10 +366,129 @@ private let device = SimulatorDevice(
     #expect(plan.operations.map(\.action) == [.boot, .setPreference, .shutdown])
 }
 
+@Test func eraseReconcilesAgainstCleanStateAndKeepsPowerPolicy() throws {
+    let preference = PreferenceValue(domain: "com.example", key: "seen", value: .bool(true))
+    let statusBar: [String: JSONValue] = ["batteryLevel": .integer(90)]
+    let current = SimulatorSnapshot(device: device, state: .init(
+        power: .shutdown,
+        applications: [.init(bundleIdentifier: "keep"), .init(bundleIdentifier: "remove")],
+        preferences: [preference],
+        statusBar: statusBar
+    ))
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "rebuild"), target: .init(udid: device.udid),
+        spec: .init(
+            eraseBeforeApply: true,
+            applications: [
+                .init(bundleIdentifier: "keep", sourcePath: "/tmp/Keep.app", running: true),
+                .init(bundleIdentifier: "remove", presence: .absent),
+            ],
+            preferences: [preference, .init(domain: "com.example", key: "deleted", value: .null)],
+            statusBar: statusBar
+        )
+    )
+
+    let plan = try StatePlanner().makePlan(profile: profile, current: current)
+    #expect(plan.operations.map(\.action) == [
+        .erase, .boot, .installApplication, .launchApplication, .setPreference, .setStatusBar, .shutdown,
+    ])
+    #expect(plan.diff.map(\.path) == [
+        "spec.applications[keep]", "spec.applications[keep].running", "spec.eraseBeforeApply",
+        "spec.preferences[com.example.seen]", "spec.statusBar",
+    ])
+}
+
+@Test func matchedOrSkippedChangesNeverWakeAShutdownDevice() throws {
+    let preference = PreferenceValue(domain: "com.example", key: "seen", value: .bool(true))
+    let current = SimulatorSnapshot(device: device, state: .init(
+        power: .shutdown,
+        applications: [.init(bundleIdentifier: "installed")],
+        preferences: [preference],
+        statusBar: ["time": .string("09:41"), "batteryLevel": .integer(80)]
+    ))
+    let matched = SimulatorStateProfile(
+        metadata: .init(name: "matched"), target: .init(udid: device.udid),
+        spec: .init(
+            applications: [.init(bundleIdentifier: "installed")],
+            preferences: [preference],
+            statusBar: ["time": .string("09:41")]
+        )
+    )
+    let plan = try StatePlanner().makePlan(profile: matched, current: current)
+    #expect(plan.diff.isEmpty)
+    #expect(plan.operations.isEmpty)
+    #expect(!plan.requiresConfirmation)
+
+    let skipped = SimulatorStateProfile(
+        metadata: .init(name: "skipped"), target: matched.target,
+        spec: .init(applications: [.init(bundleIdentifier: "missing", running: true)])
+    )
+    let skippedPlan = try StatePlanner().makePlan(profile: skipped, current: current)
+    #expect(!skippedPlan.warnings.isEmpty)
+    #expect(skippedPlan.operations.isEmpty)
+}
+
+@Test func invalidSnapshotsAreRejectedBeforePlanning() throws {
+    let app = InstalledApplication(bundleIdentifier: "duplicate")
+    let preference = PreferenceValue(domain: "x", key: "y", value: .bool(false))
+    let snapshots = [
+        SimulatorSnapshot(apiVersion: "unknown", device: device, state: .init(power: .shutdown)),
+        SimulatorSnapshot(device: device, state: .init(power: .unchanged)),
+        SimulatorSnapshot(device: device, state: .init(power: .shutdown, applications: [app, app])),
+        SimulatorSnapshot(device: device, state: .init(power: .shutdown, preferences: [preference, preference])),
+    ]
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "snapshot"), target: .init(udid: device.udid),
+        spec: .init(applications: [.init(bundleIdentifier: "duplicate")], preferences: [preference])
+    )
+    for snapshot in snapshots {
+        #expect(throws: StateCoreError.self) { try StatePlanner().makePlan(profile: profile, current: snapshot) }
+        let data = try StateCodec.encode(snapshot)
+        #expect(throws: StateCoreError.self) { try StateCodec.decodeSnapshot(from: data) }
+    }
+}
+
+@Test func preferencesAreKeyedByBothComponentsEvenWhenTheyContainSeparators() throws {
+    let first = PreferenceValue(domain: "a::b", key: "c", value: .integer(1))
+    let second = PreferenceValue(domain: "a", key: "b::c", value: .integer(2))
+    let override = PreferenceValue(domain: "a", key: "b::c", value: .integer(3))
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "pairs"), target: .init(udid: device.udid),
+        spec: .init(preferences: [first, second])
+    )
+    let layer = SimulatorStateLayer(metadata: .init(name: "new"), spec: .init(preferences: [override]))
+    let composed = try SimulatorStateComposer().compose(profile: profile, overlays: [.layer(layer)])
+    #expect(composed.spec.preferences == [override, first])
+    let current = SimulatorSnapshot(device: device, state: .init(power: .shutdown, preferences: [first, second]))
+    let plan = try StatePlanner().makePlan(profile: composed, current: current)
+    #expect(plan.diff.map(\.current) == [.integer(2)])
+    #expect(plan.diff.map(\.desired) == [.integer(3)])
+}
+
+@Test func preferenceDeletionPreservesNullThroughPlanRoundTrip() throws {
+    let deletion = PreferenceValue(domain: "example", key: "reset", value: .null)
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "delete"), target: .init(udid: device.udid),
+        spec: .init(preferences: [deletion])
+    )
+    let current = SimulatorSnapshot(device: device, state: .init(power: .shutdown))
+    let plan = try StatePlanner().makePlan(profile: profile, current: current)
+    #expect(plan.diff.first?.kind == .remove)
+    #expect(plan.diff.first?.desired == .null)
+    #expect(try StateCodec.decodePlan(from: StateCodec.encode(plan)) == plan)
+
+    var capabilities = SimulatorSnapshot.defaultCapabilities
+    capabilities["preferences"] = .init(support: .exact, readable: true, writable: true)
+    let readable = SimulatorSnapshot(device: device, state: current.state, capabilities: capabilities)
+    let converged = try StatePlanner().makePlan(profile: profile, current: readable)
+    #expect(converged.diff.isEmpty)
+    #expect(converged.operations.isEmpty)
+}
+
 @Test func unsupportedCapabilitiesAreReportedNotApplied() throws {
     let current = SimulatorSnapshot(
         device: device,
-        state: .init(power: .booted),
+        state: .init(power: .shutdown),
         capabilities: [
             "power": .init(support: .exact, readable: true, writable: true),
             "preferences": .init(
@@ -355,6 +507,43 @@ private let device = SimulatorDevice(
 
     let plan = try StatePlanner().makePlan(profile: profile, current: current)
     #expect(plan.diff.contains { $0.kind == .unsupported })
-    #expect(!plan.operations.contains { $0.action == .setPreference })
+    #expect(plan.operations.isEmpty)
     #expect(plan.warnings == ["Skipped preferences: Unavailable on this runtime"])
+}
+
+@Test func unavailablePowerControlSkipsDependentWorkIncludingErase() throws {
+    var capabilities = SimulatorSnapshot.defaultCapabilities
+    capabilities["power"] = .init(support: .unsupported, readable: true, writable: false)
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "power"), target: .init(udid: device.udid),
+        spec: .init(eraseBeforeApply: true, statusBar: ["time": .string("09:41")])
+    )
+    for power in [SimulatorPowerState.shutdown, .booted] {
+        let current = SimulatorSnapshot(device: device, state: .init(power: power), capabilities: capabilities)
+        let plan = try StatePlanner().makePlan(profile: profile, current: current)
+        #expect(plan.operations.isEmpty)
+        #expect(plan.diff.contains { $0.path == "spec.power" && $0.kind == .unsupported })
+        #expect(plan.diff.contains { $0.path == "spec.eraseBeforeApply" && $0.kind == .unsupported })
+    }
+}
+
+@Test func incompleteApplicationReadbackDoesNotClaimConvergence() throws {
+    var capabilities = SimulatorSnapshot.defaultCapabilities
+    capabilities["applications"] = .init(support: .bestEffort, readable: false, writable: true)
+    let current = SimulatorSnapshot(
+        device: device,
+        state: .init(power: .booted, applications: [.init(bundleIdentifier: "installed")]),
+        capabilities: capabilities
+    )
+    let profile = SimulatorStateProfile(
+        metadata: .init(name: "best-effort"), target: .init(udid: device.udid),
+        spec: .init(applications: [
+            .init(bundleIdentifier: "unknown", presence: .absent),
+            .init(bundleIdentifier: "installed", running: false),
+        ])
+    )
+    let plan = try StatePlanner().makePlan(profile: profile, current: current)
+    #expect(plan.operations.isEmpty)
+    #expect(plan.diff.map(\.kind) == [.unsupported, .unsupported])
+    #expect(plan.warnings.count == 2)
 }

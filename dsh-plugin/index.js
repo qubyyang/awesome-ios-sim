@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { accessSync, constants, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
@@ -22,7 +22,7 @@ export const Config = Schema.object({
     .description('Swift build configuration used by swift run.'),
   preferPrebuilt: Schema.boolean()
     .default(true)
-    .description('Use .build/<configuration>/ios-sim-state-mcp when it already exists.'),
+    .description('Use .build/<configuration>/ios-sim-state-mcp when it is an executable file.'),
   serverName: Schema.string()
     .pattern(/^[A-Za-z0-9_-]{1,32}$/)
     .default('ios_sim')
@@ -45,6 +45,16 @@ function resolvePackagePath(configuredPath, cwd, fallback) {
   return isAbsolute(value) ? value : resolve(cwd, value)
 }
 
+function isExecutableFile(path) {
+  try {
+    if (!statSync(path).isFile()) return false
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Resolve the child process passed to DSH's generic MCP client.
  *
@@ -54,7 +64,7 @@ function resolvePackagePath(configuredPath, cwd, fallback) {
 export function resolveMcpLaunch(config = {}, environment = {}) {
   const cwd = environment.cwd ?? process.cwd()
   const packageRoot = environment.packageRoot ?? bundledPackageRoot
-  const fileExists = environment.fileExists ?? existsSync
+  const canLaunch = environment.fileExists ?? isExecutableFile
   const buildConfiguration = config.buildConfiguration === 'debug' ? 'debug' : 'release'
   const toolCallTimeoutMs = Number.isFinite(config.toolCallTimeoutMs)
     ? config.toolCallTimeoutMs
@@ -78,7 +88,7 @@ export function resolveMcpLaunch(config = {}, environment = {}) {
     'ios-sim-state-mcp',
   )
 
-  if (config.preferPrebuilt !== false && fileExists(prebuiltExecutable)) {
+  if (config.preferPrebuilt !== false && canLaunch(prebuiltExecutable)) {
     return { ...base, command: prebuiltExecutable, args: [] }
   }
 

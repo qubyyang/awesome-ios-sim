@@ -38,14 +38,20 @@ jobs:
         run: npm test
 
       - name: Validate DSH bundle package
-        run: npm run pack:check
+        run: |
+          bundle_dir="$(mktemp -d)"
+          archive="$(npm pack --silent --pack-destination "$bundle_dir")"
+          tar -xzf "$bundle_dir/$archive" -C "$bundle_dir"
+          swift package --package-path "$bundle_dir/package" describe > /dev/null
 
       - name: Validate version contract
         run: Scripts/release/verify-version.sh
 
       - name: Validate distribution automation syntax
         run: |
-          bash -n Scripts/release/*.sh
+          for script in Scripts/*.sh Scripts/release/*.sh; do
+            bash -n "$script"
+          done
           ruby -c Formula/awesome-ios-sim.rb
           ruby -c Scripts/release/templates/awesome-ios-sim.rb.in
 
@@ -55,22 +61,5 @@ jobs:
       - name: Run tests
         run: swift test --parallel
 
-      - name: Validate offline example
-        run: |
-          swift run ios-sim-state compose \
-            --profile Examples/ui-tests.profile.json \
-            --preset clean-status-bar \
-            --layer Examples/ui-tests.layer.json \
-            --compact
-          swift run ios-sim-state plan \
-            --profile Examples/ui-tests.profile.json \
-            --preset clean-status-bar \
-            --layer Examples/ui-tests.layer.json \
-            --snapshot Examples/ui-tests.snapshot.json \
-            --compact
-
-      - name: Smoke test MCP discovery
-        run: |
-          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"ci","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}' \
-            | swift run ios-sim-state-mcp \
-            | grep '"supportedVersions"'
+      - name: Verify offline CLI and MCP contracts
+        run: npm run test:offline

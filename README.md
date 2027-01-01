@@ -142,8 +142,11 @@ swift run ios-sim-state apply \
   --journal simulator.report.json
 ```
 
-`apply` stops at the first failing operation. Each receipt contains the executed argument arrays, exit
-code, stdout, stderr, and timestamps.
+`apply` checks the target, operation IDs, risk labels, confirmation requirements, and command arguments for
+the entire plan. With `--confirm` it checks every install source for readability and tests atomic writes in the
+requested journal directory before the first operation. An unavailable build product returns a failed report
+with zero receipts. A runtime failure stops the plan at that operation. Each receipt records the commands,
+exit code, output, and timestamps.
 
 ## State profile
 
@@ -182,10 +185,19 @@ Fields with safe defaults may be omitted.
 }
 ```
 
-`power: "unchanged"` restores the original power state after temporary work. When an erase is planned,
-a booted device is shut down first. Boot operations wait for `simctl bootstatus -b` before dependent work.
-Profile decoding is strict: unknown fields and empty identifiers are rejected. `statusBar` accepts only the
-public `simctl status_bar` overrides and validates enum values and numeric ranges before planning.
+`power: "unchanged"` restores the original power state after temporary work. A temporary boot requires
+an actionable change. With `eraseBeforeApply`, the planner shuts down a booted device, erases it, and
+rebuilds managed state from a clean baseline. Supply a `sourcePath` for each app that needs reinstalling.
+Boot operations wait for `simctl bootstatus -b` before dependent work.
+
+Omit optional fields to use their defaults. Only a preference `value` accepts JSON `null`, which deletes
+that key. Preference arrays preserve the types of individual strings, booleans, and numbers. The decoder
+rejects unknown fields and empty identifiers. `statusBar` validates public override keys, enums, and ranges.
+
+When planning against a booted simulator, the driver tries `defaults export` once per managed domain and
+keeps only the keys listed in the profile. It skips matching values and keys already absent when deletion
+is requested. If readback is unavailable, the plan includes the requested writes. A confirmed deletion
+rechecks the key so you can replay a saved plan after the key has been removed.
 
 ### Reusable layers and presets
 
@@ -194,11 +206,10 @@ fields and deliberately has no `target`. Apply `--layer <file>` and `--preset <n
 `plan`; repeat and interleave these options in the exact order they should be merged. The base profile keeps
 its metadata and target.
 
-Merge behavior is deterministic: later scalar values win; applications replace earlier entries with the same
-`bundleIdentifier`; preferences replace the same `domain` + `key`; status-bar fields merge by key. Application
-and preference arrays are sorted in the composed output. Absence means “no opinion”; use an application with
-`presence: "absent"` when an uninstall is intended. There is no general delete/tombstone operator in
-`v1alpha1`.
+Later overlays replace scalar values, applications by `bundleIdentifier`, preferences by `domain` + `key`,
+and individual status-bar fields. Composition sorts applications and preferences after applying overlays.
+With zero overlays, it preserves the base order. Omitted fields inherit earlier values. Use
+`presence: "absent"` to uninstall an application.
 
 Built-in presets are `booted`, `clean-status-bar`, and `shutdown`. Run `ios-sim-state presets` to discover
 their descriptions. [`Examples/ui-tests.layer.json`](Examples/ui-tests.layer.json) is a complete layer example.
@@ -211,12 +222,14 @@ their descriptions. [`Examples/ui-tests.layer.json`](Examples/ui-tests.layer.jso
 | `snapshot --device <UDID>` | No | Capture managed state and capability metadata. |
 | `presets` | No | List built-in reusable presets. |
 | `compose --profile <file> [overlays]` | No | Materialize a complete profile from ordered layers and presets. |
-| `diff --profile <file> [overlays] [--snapshot <file>]` | No | Show desired/current differences. |
+| `diff --profile <file> [overlays] [--snapshot <file> \| --device <UDID>]` | No | Show desired/current differences. |
 | `plan --profile <file> [overlays] [--snapshot <file> \| --device <UDID>]` | No | Produce an ordered operation plan. |
 | `apply --plan <file>` | No | Return a dry-run report. |
 | `apply --plan <file> --confirm` | Yes | Execute the reviewed plan serially. |
 
-All machine-facing output is JSON. Use `--compact` for one-line output.
+All machine-facing output is JSON. Use `--compact` for one-line output. Choose either `--snapshot` for
+offline planning or `--device` for an explicit live target. Unknown options and repeated file or device
+selectors are rejected. Only `--layer` and `--preset` accept multiple values in order.
 
 ## MCP for AI agents
 
@@ -273,7 +286,7 @@ uninstall steps, and the host-process security boundary.
 | Power | Yes | Yes | Exact |
 | Installed apps | Yes when `listapps` is available | Yes | Best effort |
 | App running state | Not completely exposed by `simctl` | Launch/terminate | Best effort |
-| Managed preference keys | No general readback | Scalar values and scalar arrays | Best effort |
+| Managed preference keys | Requested keys during live planning on a booted simulator | Scalars, scalar arrays and deletion | Best effort |
 | Status bar overrides | No complete readback | Yes, runtime-dependent | Best effort |
 | Erase | N/A | Yes, explicit destructive operation | Exact mutation |
 
@@ -305,10 +318,11 @@ process boundary separate so a specialized helper can be introduced later if pro
 ## Development
 
 ```bash
-swift build
+swift build -c release
 swift test
 npm ci
 npm test
+npm run test:offline
 npm run pack:check
 swift run ios-sim-state plan \
   --profile Examples/ui-tests.profile.json \

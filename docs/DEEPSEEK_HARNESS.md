@@ -24,7 +24,8 @@ same Swift planner, validation, and explicit-confirmation boundary.
 - Full Xcode and an iOS Simulator runtime for live simulator operations.
 
 The plugin package is source-based. On first startup it runs the packaged Swift source with
-`swift run -c release`; later starts prefer the package-local release executable when present.
+`swift run -c release`. Later starts prefer the cached release binary when it is a regular file with execute
+permission. Otherwise the plugin invokes SwiftPM again.
 
 ## Install
 
