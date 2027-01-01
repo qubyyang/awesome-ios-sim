@@ -40,7 +40,7 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "devDependencies": {
-    "ajv": "^8.17.1"
+    "ajv": "^8.21.0"
   },
   "repository": {
     "type": "git",
